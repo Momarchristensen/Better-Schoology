@@ -26,6 +26,7 @@ import io
 import zipfile
 import mammoth
 import sys
+import time
 import tempfile
 import subprocess
 import threading
@@ -102,6 +103,82 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 PORT = 3498
 
 
+MATERIALS_REFRESH_INTERVAL = 300      # seconds between background refreshes
+MATERIALS_IDLE_TTL = 86400            # stop refreshing if nobody asked for 24h (matches cookie max_age)
+MATERIALS_MAX_FAILURES = 3            # drop an entry after this many failed refreshes in a row
+
+_MATERIAL_FETCHERS = {
+    "overdue": get_overdue_materials,
+    "upcoming": get_upcoming_materials,
+}
+_materials_cache: dict[tuple, dict] = {}
+
+
+def _token_key(token: dict) -> str:
+    return hashlib.sha256(json.dumps(token, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+async def _refresh_materials(key: tuple, force: bool = False):
+    entry = _materials_cache.get(key)
+    if entry is None:
+        return
+    async with entry["lock"]:
+        # Another request/refresh may have filled this while we waited on the lock.
+        if not force and entry["data"] is not None:
+            return
+        kind, _, section_id = key
+        data = await _MATERIAL_FETCHERS[kind](entry["token"], section_id)
+        entry["data"] = data
+        entry["updated"] = time.time()
+        entry["failures"] = 0
+
+
+async def get_cached_materials(kind: str, token: dict, section_id: Optional[str]):
+    key = (kind, _token_key(token), section_id)
+    entry = _materials_cache.get(key)
+    if entry is None:
+        entry = {
+            "token": token,
+            "data": None,
+            "updated": 0.0,
+            "last_access": time.time(),
+            "failures": 0,
+            "lock": asyncio.Lock(),
+        }
+        _materials_cache[key] = entry
+
+    entry["last_access"] = time.time()
+    entry["token"] = token
+
+    if entry["data"] is None:
+        # First request for this user/section: nothing cached yet, so wait for it.
+        try:
+            await _refresh_materials(key)
+        except Exception:
+            if entry["data"] is None:
+                _materials_cache.pop(key, None)
+            raise
+
+    return entry["data"]
+
+
+async def _materials_refresh_loop():
+    while True:
+        await asyncio.sleep(MATERIALS_REFRESH_INTERVAL)
+        now = time.time()
+        for key, entry in list(_materials_cache.items()):
+            if now - entry["last_access"] > MATERIALS_IDLE_TTL:
+                _materials_cache.pop(key, None)
+                continue
+            try:
+                await _refresh_materials(key, force=True)
+            except Exception as exc:
+                entry["failures"] += 1
+                print(f"Background refresh failed for {key[0]}: {exc}", file=sys.stderr)
+                if entry["failures"] >= MATERIALS_MAX_FAILURES:
+                    # Likely an expired session; stop hammering Schoology.
+                    _materials_cache.pop(key, None)
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     install_thread = threading.Thread(
@@ -110,7 +187,12 @@ async def lifespan(_app: FastAPI):
         daemon=True,
     )
     install_thread.start()
-    yield
+
+    refresh_task = asyncio.create_task(_materials_refresh_loop())
+    try:
+        yield
+    finally:
+        refresh_task.cancel()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -984,7 +1066,6 @@ async def api_parent_structure(request: Request, section_id: str, folder_id: str
     structure = await get_parent_structure(token, section_id, folder_id)
     return {"status": "ok", "structure": structure}
 
-
 @app.get("/api/overdue")
 async def api_overdue(request: Request, section_id: Optional[str] = None):
     cookie = request.cookies.get("sessionToken")
@@ -992,18 +1073,19 @@ async def api_overdue(request: Request, section_id: Optional[str] = None):
     if not token:
         return {"status": "error", "message": "No session token"}
 
-    overdue_materials = await get_overdue_materials(token, section_id)
+    overdue_materials = await get_cached_materials("overdue", token, section_id)
     return {"status": "ok", "materials": overdue_materials}
 
 
 @app.get("/api/upcoming")
 async def api_upcoming(request: Request, section_id: Optional[str] = None):
     cookie = request.cookies.get("sessionToken")
+
     token = parse_session_cookie(cookie)
     if not token:
         return {"status": "error", "message": "No session token"}
 
-    upcoming_materials = await get_upcoming_materials(token, section_id)
+    upcoming_materials = await get_cached_materials("upcoming", token, section_id)
     return {"status": "ok", "materials": upcoming_materials}
 
 
@@ -1317,7 +1399,7 @@ async def api_calendar_ics(request: Request):
     if not token:
         raise HTTPException(status_code=401, detail="No session token")
 
-    materials = await get_upcoming_materials(token, None)
+    materials = await get_cached_materials("upcoming", token, None)
     now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Better Schoology//EN"]
     for m in materials:

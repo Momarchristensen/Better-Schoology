@@ -217,9 +217,8 @@
         }
 
         .calendar-grid {
-            flex: 1 0 auto;
-            min-height: 384px;
-            grid-template-rows: repeat(6, minmax(0, 1fr));
+            flex: 0 0 auto;
+            grid-auto-rows: var(--calendar-cell-min-height);
         }
 
 
@@ -240,10 +239,13 @@
 
         .calendar-day {
             position: relative;
+            height: var(--calendar-cell-min-height);
             min-height: 0;
+            box-sizing: border-box;
             overflow-x: hidden;
             overflow-y: auto;
-            scrollbar-width: none;
+            scrollbar-width: thin;
+            scrollbar-color: rgb(148 163 184 / 45%) transparent;
             padding: 9px;
             background: rgb(255 255 255 / 7%);
             border: 1px solid var(--border);
@@ -257,7 +259,12 @@
         }
 
         .calendar-day::-webkit-scrollbar {
-            display: none;
+            width: 6px;
+        }
+
+        .calendar-day::-webkit-scrollbar-thumb {
+            background: rgb(148 163 184 / 45%);
+            border-radius: 999px;
         }
 
         .calendar-day:hover {
@@ -369,10 +376,6 @@
                 --calendar-gap: 5px;
                 --calendar-cell-min-height: 76px;
                 --calendar-radius: 10px;
-            }
-
-            .calendar-grid {
-                min-height: 320px;
             }
 
             .calendar-section {
@@ -578,7 +581,13 @@
             const todayKey = new Date().toDateString()
             const firstCell = new Date(viewDate)
             firstCell.setDate(1 - viewDate.getDay())
-            for (let index = 0; index < 42; index++) {
+            const daysInMonth = new Date(
+                viewDate.getFullYear(),
+                viewDate.getMonth() + 1,
+                0,
+            ).getDate()
+            const weekCount = Math.ceil((viewDate.getDay() + daysInMonth) / 7)
+            for (let index = 0; index < weekCount * 7; index++) {
                 const date = new Date(firstCell)
                 date.setDate(firstCell.getDate() + index)
                 const dayClone = dayTemplate.content.cloneNode(true)

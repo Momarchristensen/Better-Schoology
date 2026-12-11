@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from urllib.parse import parse_qs, unquote, urlparse, urljoin
@@ -10,7 +10,6 @@ from pathlib import Path
 import time
 from config import base_url
 from html import escape
-
 
 script_dir = Path(__file__).resolve().parent
 
@@ -808,7 +807,7 @@ async def get_section(session_token, section_id):
 
     return user_course
 
-PARENT_LINK_TTL_SECONDS = 15 * 60 
+PARENT_LINK_TTL_SECONDS = 24 * 60 * 60
 
 
 class TTLCache:
@@ -848,43 +847,59 @@ class TTLCache:
 
 _parent_link_cache = TTLCache(PARENT_LINK_TTL_SECONDS)
 
+def _due_sort_key(material):
+    due = material.get("dueDate")
+    if not due:
+        # No due date: push to the end
+        return (1, datetime.max.replace(tzinfo=timezone.utc))
+    try:
+        return (0, datetime.fromisoformat(due))
+    except ValueError:
+        return (1, datetime.max.replace(tzinfo=timezone.utc))
 
 async def _get_events_materials(session_token, kind, section_id=None):
-    url = f"{base_url}/v2/events/{kind}"
-    if section_id:
-        url += f"?section={section_id}"
+    if section_id is None:
+        sections = await get_sections(session_token)
+        section_ids = [section["id"] for section in sections] # loop through all sections because api does not show all materials for some reason
+    else:
+        section_ids = [section_id]
 
-    resp = await get_json(session_token, url)
+    async def fetch_section(sid):
+        url = f"{base_url}/v2/events/{kind}?section={sid}"
+        resp = await get_json(session_token, url)
 
-    items = resp["@items"]
-    extras_by_id = {extra["@id"]: extra for extra in resp.get("@extra", {})}
-    ids = [item["@id"] for item in items if item["@id"] in extras_by_id]
+        items = resp["@items"]
+        extras_by_id = {extra["@id"]: extra for extra in resp.get("@extra", [])}
+        ids = [item["@id"] for item in items if item["@id"] in extras_by_id]
 
-    missing_ids = []
-    for material_id in ids:
-        parent = _parent_link_cache.get(material_id)
-        if parent is not None:
-            extras_by_id[material_id].setdefault("@links", {})["parent"] = parent
-        else:
-            missing_ids.append(material_id)
-
-    # Only fetch full material JSON for cache misses (the @extra payload
-    # has a buggy "parent" link, so we need the real one).
-    if missing_ids:
-        fetched = await request_data(session_token, missing_ids)
-
-        for material_id, full_material in zip(missing_ids, fetched):
-            if isinstance(full_material, Exception):
-                raise full_material
-            parent = full_material.get("@links", {}).get("parent")
+        missing_ids = []
+        for material_id in ids:
+            parent = _parent_link_cache.get(material_id)
             if parent is not None:
                 extras_by_id[material_id].setdefault("@links", {})["parent"] = parent
-                _parent_link_cache.set(material_id, parent)
+            else:
+                missing_ids.append(material_id)
 
-    return await asyncio.gather(
-        *(resolve_full_material(session_token, extras_by_id[mid]) for mid in ids)
+        if missing_ids:
+            fetched = await request_data(session_token, missing_ids)
+            for material_id, full_material in zip(missing_ids, fetched):
+                if isinstance(full_material, Exception):
+                    raise full_material
+                parent = full_material.get("@links", {}).get("parent")
+                if parent is not None:
+                    extras_by_id[material_id].setdefault("@links", {})["parent"] = parent
+                    _parent_link_cache.set(material_id, parent)
+
+        return [extras_by_id[mid] for mid in ids]
+
+    per_section = await asyncio.gather(*(fetch_section(sid) for sid in section_ids))
+    all_extras = [extra for section_extras in per_section for extra in section_extras]
+
+    materials = await asyncio.gather(
+        *(resolve_full_material(session_token, extra) for extra in all_extras)
     )
 
+    return sorted(materials, key=_due_sort_key)
 
 async def get_overdue_materials(session_token, section_id=None):
     return await _get_events_materials(session_token, "overdue", section_id)
@@ -892,6 +907,7 @@ async def get_overdue_materials(session_token, section_id=None):
 
 async def get_upcoming_materials(session_token, section_id=None):
     return await _get_events_materials(session_token, "upcoming", section_id)
+
 async def resolve_materials_list(session_token, materials):
     resolved_materials = []
     for material in materials:
